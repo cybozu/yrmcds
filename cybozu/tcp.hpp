@@ -185,30 +185,37 @@ public:
     // This function receives data from the socket.  Since this uses `with_fd`
     // internally, the reactor thread should not call this.
     //
+    // This function invalidates this resource when the socket is closed or
+    // reset by the peer.
+    //
     // @return The result of the operation.
     recv_result receive(dynbuf& buf, const std::size_t max_recvsize) {
         char* p = buf.prepare(max_recvsize);
-        ::ssize_t n;
-        auto ret = with_fd([=, &n](int fd) -> bool {
+        ::ssize_t n = -1;
+        int err = 0;
+        auto ret = with_fd([=, &n, &err](int fd) -> bool {
             do {
                 n = ::recv(fd, p, max_recvsize, 0);
             } while( n == -1 && errno == EINTR );
 
-            return (n != -1) || (errno != ECONNRESET);
+            // Save errno because with_fd may change the value of errno.
+            if( n == -1 ) err = errno;
+
+            // Returning false makes with_fd invalidate this resource and
+            // request the reactor to close the fd.  Do so when the peer
+            // has closed (n == 0) or when it reset the connection.
+            if( n == 0 ) return false;
+            return (n != -1) || (err != ECONNRESET);
         });
 
         if( ! ret ) {
-            return recv_result::RESET;
-        }
-
-        if( n == 0 ) {
-            return recv_result::NONE;
+            return (n == 0) ? recv_result::NONE : recv_result::RESET;
         }
 
         if( n == -1 ) {
-            if( errno == EAGAIN || errno == EWOULDBLOCK )
+            if( err == EAGAIN || err == EWOULDBLOCK )
                 return recv_result::AGAIN;
-            throw_unix_error(errno, "recv");
+            throw_unix_error(err, "recv");
         }
 
         buf.consume(n);
