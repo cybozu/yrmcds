@@ -205,8 +205,6 @@ public:
             // Save errno because with_fd may change the value of errno.
             if( n == -1 ) err = errno;
 
-            // Returning false makes with_fd invalidate this resource and
-            // request the reactor to close the fd.
             if( n == 0 ) {
                 // The peer has closed (or half-closed) the connection.
                 // Close now if nothing is pending; otherwise let
@@ -215,6 +213,8 @@ public:
                 m_shutdown = true;
                 if( empty() ) {
                     _flush(fd);
+                    // Returning false makes with_fd invalidate this resource
+                    // and request the reactor to close the fd.
                     return false;
                 }
                 g.unlock();
