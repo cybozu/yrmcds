@@ -175,7 +175,7 @@ public:
         OK,    // Received some data.
         AGAIN, // No data was available.
         RESET, // Connection reset by peer.
-        NONE,  // Peer half-closed the connection.
+        NONE,  // Peer closed the connection.  No more data can be sent.
     };
 
     // Receive data from the socket.
@@ -185,8 +185,12 @@ public:
     // This function receives data from the socket.  Since this uses `with_fd`
     // internally, the reactor thread should not call this.
     //
-    // This function invalidates this resource when the socket is closed or
-    // reset by the peer.
+    // This function invalidates this resource when the socket is reset
+    // by the peer.  When the peer closes (or half-closes) the connection,
+    // this resource is invalidated immediately if there is no pending
+    // data to be sent; otherwise, it is invalidated after all pending
+    // data are sent, so that half-closed clients receive full responses.
+    // No more data can be sent once the peer has closed the connection.
     //
     // @return The result of the operation.
     recv_result receive(dynbuf& buf, const std::size_t max_recvsize) {
@@ -201,16 +205,27 @@ public:
             // Save errno because with_fd may change the value of errno.
             if( n == -1 ) err = errno;
 
-            // Returning false makes with_fd invalidate this resource and
-            // request the reactor to close the fd.  Do so when the peer
-            // has closed (n == 0) or when it reset the connection.
-            if( n == 0 ) return false;
+            if( n == 0 ) {
+                // The peer has closed (or half-closed) the connection.
+                // Close now if nothing is pending; otherwise let
+                // <write_pending_data> close after draining pending data.
+                lock_guard g(m_lock);
+                m_shutdown = true;
+                if( empty() ) {
+                    _flush(fd);
+                    // Returning false makes with_fd invalidate this resource
+                    // and request the reactor to close the fd.
+                    return false;
+                }
+                g.unlock();
+                m_cond_write.notify_all();
+                return true;
+            }
             return (n != -1) || (err != ECONNRESET);
         });
 
-        if( ! ret ) {
-            return (n == 0) ? recv_result::NONE : recv_result::RESET;
-        }
+        if( n == 0 ) return recv_result::NONE;
+        if( ! ret ) return recv_result::RESET;
 
         if( n == -1 ) {
             if( err == EAGAIN || err == EWOULDBLOCK )
